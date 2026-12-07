@@ -12,6 +12,8 @@ Usage:
 import os
 import sys
 import json
+import time
+import base64
 import argparse
 import logging
 import webbrowser
@@ -65,10 +67,40 @@ def sync_naukri_data():
 
 
 class TrackerServerHandler(SimpleHTTPRequestHandler):
-    """Custom handler to serve dashboard.html and handle /api/sync endpoint."""
+    """Custom handler to serve dashboard.html and handle /api/sync and /api/session endpoints."""
+
+    SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "naukri_session.json")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=os.path.dirname(os.path.abspath(__file__)), **kwargs)
+
+    def _send_cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        if origin in ("https://www.naukri.com", "https://naukri.com") or origin.startswith(
+            ("http://localhost:", "http://127.0.0.1:")
+        ):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        else:
+            self.send_header("Access-Control-Allow-Origin", "https://www.naukri.com")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    @staticmethod
+    def _jwt_exp(token: str) -> float:
+        if not token or token.count(".") != 2:
+            return 0.0
+        try:
+            seg = token.split(".")[1]
+            seg += "=" * (-len(seg) % 4)
+            return float(json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("exp") or 0.0)
+        except Exception:
+            return 0.0
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -77,6 +109,7 @@ class TrackerServerHandler(SimpleHTTPRequestHandler):
             return super().do_GET()
         elif parsed.path == "/api/data":
             self.send_response(200)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             if os.path.exists(HISTORY_FILE):
@@ -88,6 +121,9 @@ class TrackerServerHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/sync":
             self.handle_sync()
             return
+        elif parsed.path == "/api/session/status":
+            self.handle_session_status()
+            return
         return super().do_GET()
 
     def do_POST(self):
@@ -95,8 +131,98 @@ class TrackerServerHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/sync":
             self.handle_sync()
             return
+        elif parsed.path == "/api/session":
+            self.handle_session_update()
+            return
         self.send_response(404)
         self.end_headers()
+
+    def handle_session_status(self):
+        data = {}
+        if os.path.exists(self.SESSION_FILE):
+            try:
+                with open(self.SESSION_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except Exception:
+                data = {}
+        nauk_at = data.get("nauk_at", "")
+        exp = self._jwt_exp(nauk_at)
+        remaining = max(0, int(exp - time.time())) if exp else 0
+        payload = json.dumps({
+            "has_token": bool(nauk_at),
+            "has_refresh_token": bool(data.get("nauk_rt")),
+            "expires_in_seconds": remaining,
+        }).encode("utf-8")
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def handle_session_update(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            incoming = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            err = json.dumps({"error": f"Invalid JSON: {exc}"}).encode("utf-8")
+            self.send_response(400)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(err)
+            return
+
+        new_at = (incoming.get("nauk_at") or "").strip()
+        new_rt = (incoming.get("nauk_rt") or "").strip()
+        if not new_at and not new_rt:
+            err = json.dumps({"error": "Missing nauk_at or nauk_rt"}).encode("utf-8")
+            self.send_response(400)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(err)
+            return
+
+        new_exp = self._jwt_exp(new_at) if new_at else 0.0
+        if new_at and new_exp and new_exp <= time.time():
+            err = json.dumps({"error": "Provided nauk_at is already expired"}).encode("utf-8")
+            self.send_response(400)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(err)
+            return
+
+        existing = {}
+        if os.path.exists(self.SESSION_FILE):
+            try:
+                with open(self.SESSION_FILE, "r", encoding="utf-8") as f:
+                    existing = json.load(f) or {}
+            except Exception:
+                existing = {}
+
+        updated = dict(existing)
+        existing_exp = self._jwt_exp(existing.get("nauk_at", ""))
+        if new_at and (not existing_exp or new_exp >= existing_exp):
+            updated["nauk_at"] = new_at
+        if new_rt:
+            updated["nauk_rt"] = new_rt
+        updated["saved_at"] = time.time()
+
+        with open(self.SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump(updated, f, indent=2)
+
+        log.info("Updated Naukri session token via local sync endpoint (expires_in=%ds).",
+                 max(0, int((self._jwt_exp(updated.get("nauk_at", "")) - time.time()))))
+        payload = json.dumps({"ok": True, "has_refresh_token": bool(updated.get("nauk_rt"))}).encode("utf-8")
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def handle_sync(self):
         log.info("Live sync requested via Web Dashboard...")
@@ -124,18 +250,21 @@ class TrackerServerHandler(SimpleHTTPRequestHandler):
 
 def run_web_dashboard(port: int = 5050, auto_open: bool = True):
     """Start local web server and open the graphical dashboard."""
-    # Ensure dashboard files exist first
-    if not os.path.exists(HISTORY_FILE) or not os.path.exists(DASHBOARD_HTML_FILE):
+    # Ensure dashboard files exist first when running interactively
+    if auto_open and (not os.path.exists(HISTORY_FILE) or not os.path.exists(DASHBOARD_HTML_FILE)):
         log.info("Initial metrics not found. Fetching now...")
-        sync_naukri_data()
+        try:
+            sync_naukri_data()
+        except Exception as exc:
+            log.warning("Initial sync skipped (%s)", exc)
 
-    server_address = ("", port)
+    server_address = ("127.0.0.1", port)
     try:
         httpd = HTTPServer(server_address, TrackerServerHandler)
     except OSError as err:
-        if "Address already in use" in str(err):
+        if auto_open and "Address already in use" in str(err):
             port += 1
-            httpd = HTTPServer(("", port), TrackerServerHandler)
+            httpd = HTTPServer(("127.0.0.1", port), TrackerServerHandler)
         else:
             raise
 

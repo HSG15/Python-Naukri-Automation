@@ -33,11 +33,13 @@ UPLOADER_LABEL="com.harishankargiri.naukri-uploader"
 APPLIER_LABEL="com.harishankargiri.naukri-applier"
 WEEKLY_LABEL="com.harishankargiri.naukri-weekly-summary"
 WATCHER_LABEL="com.harishankargiri.naukri-watcher"
+TOKENSYNC_LABEL="com.harishankargiri.naukri-token-sync"
 
 UPLOADER_PLIST="$AGENTS_DIR/$UPLOADER_LABEL.plist"
 APPLIER_PLIST="$AGENTS_DIR/$APPLIER_LABEL.plist"
 WEEKLY_PLIST="$AGENTS_DIR/$WEEKLY_LABEL.plist"
 WATCHER_PLIST="$AGENTS_DIR/$WATCHER_LABEL.plist"
+TOKENSYNC_PLIST="$AGENTS_DIR/$TOKENSYNC_LABEL.plist"
 
 echo ""
 echo "════════════════════════════════════════════════════════"
@@ -45,7 +47,7 @@ echo "  Naukri Smart Scheduler Setup"
 echo "════════════════════════════════════════════════════════"
 
 # ── unload existing agents if running ────────────────────────────
-for LABEL in "$UPLOADER_LABEL" "$APPLIER_LABEL" "$WEEKLY_LABEL" "com.harishankargiri.naukri-recommended" "$WATCHER_LABEL"; do
+for LABEL in "$UPLOADER_LABEL" "$APPLIER_LABEL" "$WEEKLY_LABEL" "com.harishankargiri.naukri-recommended" "$WATCHER_LABEL" "$TOKENSYNC_LABEL"; do
     if launchctl list | grep -q "$LABEL"; then
         echo "  Unloading existing agent: $LABEL"
         launchctl unload "$AGENTS_DIR/$LABEL.plist" 2>/dev/null
@@ -236,11 +238,48 @@ EOF
 
 echo "  ✅ Created watcher plist         → Every 15 minutes (catch-up)"
 
+# ── 5. TOKEN SYNC + DASHBOARD SERVER plist (Always on port 5050) ─
+cat <<EOF > "$TOKENSYNC_PLIST"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$TOKENSYNC_LABEL</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>$PYTHON</string>
+        <string>$WORKSPACE_DIR/track_profile.py</string>
+        <string>--serve</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>WorkingDirectory</key>
+    <string>$WORKSPACE_DIR</string>
+
+    <key>StandardOutPath</key>
+    <string>$WORKSPACE_DIR/token_sync.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>$WORKSPACE_DIR/token_sync.log</string>
+</dict>
+</plist>
+EOF
+
+echo "  ✅ Created token-sync plist      → http://127.0.0.1:5050 (Tampermonkey + dashboard)"
+
 # ── set permissions ───────────────────────────────────────────────
 chmod 644 "$UPLOADER_PLIST"
 chmod 644 "$APPLIER_PLIST"
 chmod 644 "$WEEKLY_PLIST"
 chmod 644 "$WATCHER_PLIST"
+chmod 644 "$TOKENSYNC_PLIST"
 
 # ── load all agents ───────────────────────────────────────────────
 echo ""
@@ -249,6 +288,7 @@ launchctl load "$UPLOADER_PLIST"
 launchctl load "$APPLIER_PLIST"
 launchctl load "$WEEKLY_PLIST"
 launchctl load "$WATCHER_PLIST"
+launchctl load "$TOKENSYNC_PLIST"
 
 # ── verify ────────────────────────────────────────────────────────
 echo ""
@@ -256,11 +296,13 @@ UPLOADER_OK=false
 APPLIER_OK=false
 WEEKLY_OK=false
 WATCHER_OK=false
+TOKENSYNC_OK=false
 
 if launchctl list | grep -q "$UPLOADER_LABEL"; then UPLOADER_OK=true; fi
 if launchctl list | grep -q "$APPLIER_LABEL";  then APPLIER_OK=true;  fi
 if launchctl list | grep -q "$WEEKLY_LABEL";   then WEEKLY_OK=true;   fi
 if launchctl list | grep -q "$WATCHER_LABEL";  then WATCHER_OK=true;  fi
+if launchctl list | grep -q "$TOKENSYNC_LABEL"; then TOKENSYNC_OK=true; fi
 
 echo "════════════════════════════════════════════════════════"
 echo "  Verification"
@@ -288,6 +330,12 @@ if $WATCHER_OK; then
     echo "  ✅ Watcher agent loaded         (Every 15 minutes)"
 else
     echo "  ❌ Watcher agent FAILED to load"
+fi
+
+if $TOKENSYNC_OK; then
+    echo "  ✅ Token-sync server loaded     (http://127.0.0.1:5050)"
+else
+    echo "  ❌ Token-sync server FAILED to load"
 fi
 
 echo ""

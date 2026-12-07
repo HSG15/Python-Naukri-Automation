@@ -4,6 +4,7 @@ import time
 import functools
 import os
 import json
+import base64
 from io import BytesIO
 from src.client.session import build_session
 from src.config.constants import *
@@ -176,55 +177,357 @@ class NaukriLoginClient:
                 time.sleep(15)
         return None
 
+    def _get_project_root(self):
+        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
     def _get_session_file_path(self):
-        return os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "naukri_session.json"
-        )
+        return os.path.join(self._get_project_root(), "naukri_session.json")
+
+    def _get_browser_profile_dir(self):
+        return os.path.join(self._get_project_root(), ".naukri_browser_profile")
+
+    @staticmethod
+    def _jwt_payload(token: str) -> dict:
+        if not token or token.count(".") != 2:
+            return {}
+        try:
+            segment = token.split(".")[1]
+            segment += "=" * (-len(segment) % 4)
+            return json.loads(base64.urlsafe_b64decode(segment).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _jwt_remaining_seconds(self, token: str):
+        exp = self._jwt_payload(token).get("exp")
+        if isinstance(exp, (int, float)):
+            return float(exp) - time.time()
+        return None
+
+    def _serialize_session_cookies(self) -> list:
+        serialized = []
+        try:
+            for c in self.session.get_cookies_detailed():
+                if not c.name:
+                    continue
+                serialized.append({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain or ".naukri.com",
+                    "path": c.path or "/",
+                    "secure": bool(getattr(c, "secure", False)),
+                    "http_only": bool(getattr(c, "http_only", False)),
+                    "same_site": getattr(c, "same_site", "") or "",
+                })
+        except Exception as e:
+            logger.debug("Failed serializing cookies: %s", e)
+        return serialized
+
+    def _apply_cookies_to_session(self, cookies_list: list):
+        for c in cookies_list:
+            name = c.get("name")
+            value = c.get("value")
+            if not name or value is None:
+                continue
+            domain = c.get("domain") or ".naukri.com"
+            path = c.get("path") or "/"
+            same_site = c.get("same_site") or c.get("sameSite") or ""
+            if same_site not in ("Strict", "Lax", "None", ""):
+                same_site = ""
+            try:
+                self.session.delete_cookie(name, domain=domain)
+            except Exception:
+                pass
+            try:
+                self.session.set_cookie(
+                    name,
+                    str(value),
+                    domain=domain,
+                    path=path,
+                    secure=bool(c.get("secure", False)),
+                    http_only=bool(c.get("http_only", c.get("httpOnly", False))),
+                    same_site=same_site,
+                )
+            except Exception as e:
+                logger.debug("Failed setting cookie %s: %s", name, e)
+
+    def _set_single_naukri_cookie(self, name: str, value: str, http_only: bool = False):
+        for dom in ("www.naukri.com", ".naukri.com", "naukri.com"):
+            try:
+                self.session.delete_cookie(name, domain=dom)
+            except Exception:
+                pass
+        try:
+            self.session.set_cookie(
+                name,
+                value,
+                domain=".naukri.com",
+                path="/",
+                secure=True,
+                http_only=http_only,
+            )
+        except Exception as e:
+            logger.debug("Failed setting cookie %s: %s", name, e)
 
     def _save_session(self, token: str):
         try:
             path = self._get_session_file_path()
+            existing = {}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                except Exception:
+                    existing = {}
+
+            merged_map = {}
+            for c in existing.get("cookies", []):
+                key = (c.get("name"), c.get("domain") or ".naukri.com", c.get("path") or "/")
+                if c.get("name"):
+                    merged_map[key] = c
+
+            for c in self._serialize_session_cookies():
+                key = (c["name"], c["domain"], c["path"])
+                merged_map[key] = c
+
+            merged_cookies = list(merged_map.values())
+            nauk_rt = next(
+                (c["value"] for c in merged_cookies if c["name"] == "nauk_rt" and c.get("value")),
+                existing.get("nauk_rt") or os.getenv("NAUKRI_REFRESH_TOKEN"),
+            )
+
+            payload = {
+                "nauk_at": token,
+                "saved_at": time.time(),
+            }
+            if nauk_rt:
+                payload["nauk_rt"] = nauk_rt
+            if merged_cookies:
+                payload["cookies"] = merged_cookies
+
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"nauk_at": token, "saved_at": time.time()}, f, indent=2)
-            logger.info("Saved active session to %s", os.path.basename(path))
+                json.dump(payload, f, indent=2)
+            logger.info("Saved active session to %s (cookies=%d, has_refresh_token=%s)",
+                        os.path.basename(path), len(merged_cookies), bool(nauk_rt))
         except Exception as e:
             logger.debug("Failed saving session file: %s", e)
 
-    def _load_saved_session(self):
-        token = os.getenv("NAUKRI_AUTH_TOKEN")
-        path = self._get_session_file_path()
-        if not token and os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    token = data.get("nauk_at") or data.get("token")
-            except Exception as e:
-                logger.debug("Failed reading session file: %s", e)
-
-        if not token:
+    def _refresh_session_with_cookies(self):
+        """
+        Refresh expired `nauk_at` access token using Naukri's official
+        `/central-login-services/v0/credentials/login-status` endpoint and
+        persisted `nauk_rt` / session cookies.
+        """
+        cookies = self.session.get_cookies_detailed()
+        has_rt = any(c.name == "nauk_rt" and c.value for c in cookies)
+        if not has_rt and not cookies:
             return None
 
-        logger.info("Found saved Naukri session token — validating session...")
+        logger.info("Attempting automatic session refresh via Naukri login-status...")
+        # Remove stale nauk_at so we only pick up a newly issued token from Set-Cookie
+        for dom in ("www.naukri.com", ".naukri.com", "naukri.com", ""):
+            try:
+                self.session.delete_cookie("nauk_at", domain=dom)
+            except Exception:
+                pass
+
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+            "appid": "105",
+            "clientid": "d3skt0p",
+            "systemid": "jobseeker",
+            "referer": "https://www.naukri.com/mnjuser/homepage",
+        }
         try:
-            self.session.set_cookie("nauk_at", token, domain=".naukri.com")
-            self.session.set_cookie("nauk_at", token, domain="www.naukri.com")
+            res = self.session.get(LOGIN_STATUS_URL, headers=headers, timeout=20)
+        except Exception as exc:
+            logger.warning("Session refresh request failed: %s", exc)
+            return None
+
+        if not res.ok:
+            logger.warning("Session refresh endpoint returned HTTP %s", res.status_code)
+            return None
+
+        try:
+            body = res.json()
         except Exception:
-            pass
-        self.naukri_session = NaukriSession(token, self.session.cookies)
+            body = {}
+
+        logged_in = bool(body.get("loggedin") or (body.get("data") or {}).get("loggedin"))
+        new_token = next(
+            (c.value for c in self.session.get_cookies_detailed() if c.name == "nauk_at" and c.value),
+            None,
+        )
+        if not logged_in or not new_token:
+            logger.info("Automatic session refresh did not return an active session (loggedin=%s).", logged_in)
+            return None
+
+        self.naukri_session = NaukriSession(new_token, self.session.cookies)
+        self.profile_id = None
         try:
             pid = self.fetch_profile_id()
             if pid:
-                logger.info("Saved session is valid! Logged in as profile_id=%s ✓ (skipping password login)", pid)
+                self._save_session(new_token)
+                logger.info("Session auto-refreshed via nauk_rt! Logged in as profile_id=%s ✓", pid)
                 try:
                     self.cache["form_key"] = self.get_form_key2()
                 except Exception:
                     pass
                 return self.naukri_session
         except Exception as exc:
-            logger.warning("Saved session token is expired or invalid (%s). Falling back to password login...", exc)
+            logger.warning("Refreshed token validation failed: %s", exc)
             self.naukri_session = None
             self.profile_id = None
+        return None
+
+    def _find_playwright_chromium_exe(self):
+        import glob
+        patterns = [
+            os.path.expanduser("~/Library/Caches/ms-playwright/chromium-*/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+            os.path.expanduser("~/Library/Caches/ms-playwright/chromium-*/chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+            os.path.expanduser("~/Library/Caches/ms-playwright/chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+        ]
+        for pattern in patterns:
+            matches = sorted(glob.glob(pattern), reverse=True)
+            if matches:
+                return matches[0]
+        return None
+
+    def _refresh_from_browser_profile(self):
+        """
+        Fallback: if `.naukri_browser_profile` exists from a previous interactive
+        login, check headless if that profile still holds an active logged-in session
+        and harvest its refreshed cookies. Immediately aborts if logged out or on login page.
+        """
+        profile_dir = self._get_browser_profile_dir()
+        if not os.path.isdir(profile_dir):
+            return None
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            return None
+
+        logger.info("Checking persistent browser profile for active Naukri session...")
+        exe = self._find_playwright_chromium_exe()
+        try:
+            with sync_playwright() as p:
+                launch_kwargs = {
+                    "headless": True,
+                    "args": ["--disable-blink-features=AutomationControlled"],
+                }
+                if exe:
+                    launch_kwargs["executable_path"] = exe
+                ctx = p.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+                try:
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    page.goto("https://www.naukri.com/mnjuser/homepage", wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_timeout(4000)
+                    if "nlogin" in page.url or "login" in page.url.lower():
+                        logger.info("Persistent browser profile is not logged in (redirected to login).")
+                        return None
+                    cookies = ctx.cookies("https://www.naukri.com")
+                finally:
+                    ctx.close()
+        except Exception as exc:
+            logger.debug("Persistent browser profile check failed: %s", exc)
+            return None
+
+        at_cookie = next((c for c in cookies if c.get("name") == "nauk_at" and c.get("value")), None)
+        if not at_cookie:
+            return None
+
+        self._apply_cookies_to_session(cookies)
+        token = at_cookie["value"]
+        self.naukri_session = NaukriSession(token, self.session.cookies)
+        self.profile_id = None
+        try:
+            pid = self.fetch_profile_id()
+            if pid:
+                self._save_session(token)
+                logger.info("Synced live session from browser profile! profile_id=%s ✓", pid)
+                try:
+                    self.cache["form_key"] = self.get_form_key2()
+                except Exception:
+                    pass
+                return self.naukri_session
+        except Exception as exc:
+            logger.warning("Browser profile cookies validation failed: %s", exc)
+            self.naukri_session = None
+            self.profile_id = None
+        return None
+
+    def _load_saved_session(self):
+        env_at = os.getenv("NAUKRI_AUTH_TOKEN")
+        env_rt = os.getenv("NAUKRI_REFRESH_TOKEN")
+        path = self._get_session_file_path()
+
+        data = {}
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except Exception as e:
+                logger.debug("Failed reading session file: %s", e)
+
+        cookies_list = data.get("cookies") or []
+        if cookies_list:
+            self._apply_cookies_to_session(cookies_list)
+
+        token = env_at or data.get("nauk_at") or data.get("token")
+        rt_token = env_rt or data.get("nauk_rt")
+
+        # Keep whichever nauk_at is newer (higher exp) between cookies_list and top-level token
+        cookie_at = next((c.get("value") for c in cookies_list if c.get("name") == "nauk_at" and c.get("value")), None)
+        if token and cookie_at and token != cookie_at:
+            exp_top = self._jwt_payload(token).get("exp") or 0
+            exp_jar = self._jwt_payload(cookie_at).get("exp") or 0
+            if exp_jar > exp_top and not env_at:
+                token = cookie_at
+
+        if token:
+            self._set_single_naukri_cookie("nauk_at", token, http_only=False)
+        if rt_token:
+            has_rt_in_jar = any(c.name == "nauk_rt" and c.value == rt_token for c in self.session.get_cookies_detailed())
+            if not has_rt_in_jar:
+                self._set_single_naukri_cookie("nauk_rt", rt_token, http_only=True)
+
+        if token:
+            remaining = self._jwt_remaining_seconds(token)
+            if remaining is not None and remaining <= 180:
+                logger.info("Saved nauk_at is expired or expiring soon (%.0fs left). Refreshing first...", remaining)
+                refreshed = self._refresh_session_with_cookies()
+                if refreshed:
+                    return refreshed
+            else:
+                logger.info("Found saved Naukri session token — validating session...")
+                self.naukri_session = NaukriSession(token, self.session.cookies)
+                try:
+                    pid = self.fetch_profile_id()
+                    if pid:
+                        logger.info("Saved session is valid! Logged in as profile_id=%s ✓ (skipping password login)", pid)
+                        try:
+                            self.cache["form_key"] = self.get_form_key2()
+                        except Exception:
+                            pass
+                        return self.naukri_session
+                except Exception as exc:
+                    logger.warning("Saved nauk_at validation failed (%s). Trying refresh token...", exc)
+                    self.naukri_session = None
+                    self.profile_id = None
+                    refreshed = self._refresh_session_with_cookies()
+                    if refreshed:
+                        return refreshed
+        elif rt_token or cookies_list:
+            refreshed = self._refresh_session_with_cookies()
+            if refreshed:
+                return refreshed
+
+        browser_session = self._refresh_from_browser_profile()
+        if browser_session:
+            return browser_session
+
+        if token or rt_token or cookies_list:
+            logger.warning("Saved session & refresh token expired/invalid. Falling back to password login...")
         return None
 
     def login(self):
@@ -265,6 +568,13 @@ class NaukriLoginClient:
                         "Daily OTP quota limit reached. Naukri has blocked further OTP emails today. "
                         "This will reset tomorrow. No action needed — next scheduled run will succeed."
                     )
+
+            if err_data.get("captchaSiteKey") or b"captcha" in res.content.lower():
+                logger.error(
+                    "Naukri password login blocked by reCAPTCHA. "
+                    "Run 'venv/bin/python save_session.py --browser --upload' once to refresh session cookies."
+                )
+                raise NaukriAuthError("Login blocked by reCAPTCHA (run save_session.py --browser)")
 
             print(res.content)
             raise NaukriAuthError("Login failed")
@@ -455,7 +765,12 @@ class NaukriLoginClient:
             return self.profile_id
 
         res = self._fetch_dashboard()
-        data = res.json()
+        if not res.ok:
+            raise NaukriAuthError(f"Dashboard request failed (HTTP {res.status_code})")
+        try:
+            data = res.json()
+        except Exception as exc:
+            raise NaukriParseError(f"Invalid dashboard response: {exc}") from exc
 
         pid = data.get("profileId") or data.get("dashBoard", {}).get("profileId")
         if not pid:

@@ -40,6 +40,7 @@ recommended_seen_jobs.json
 run_history.json
 profile_tracker_history.json
 naukri_session.json
+.naukri_browser_profile/
 *.html
 *.lock
 

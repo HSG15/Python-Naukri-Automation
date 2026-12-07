@@ -29,6 +29,7 @@ Daily Cap:
 """
 
 import os
+import re
 import sys
 import time
 import json
@@ -1214,14 +1215,20 @@ def catch_up_run() -> bool:
     log.info("=" * 55)
     log.info("CATCH-UP CHECK — %s", datetime.now().strftime("%Y-%m-%d %H:%M"))
 
-    # Quick internet check first. If no internet, exit immediately — no point running.
-    try:
-        r = requests.get("https://www.google.com", timeout=5)
-        if r.status_code != 200:
-            log.info("Internet not active during catch-up check. Exiting.")
-            return False
-    except Exception:
-        log.info("Internet check failed during catch-up check. Exiting.")
+    # Quick internet check with brief retry (handles macOS wake-from-sleep WatchPaths firing before Wi-Fi associates).
+    internet_ok = False
+    for attempt in range(4):
+        try:
+            r = requests.get("https://www.google.com", timeout=5)
+            if r.status_code == 200:
+                internet_ok = True
+                break
+        except Exception:
+            pass
+        if attempt < 3:
+            time.sleep(5)
+    if not internet_ok:
+        log.info("Internet not active during catch-up check. Exiting.")
         return False
 
     now = datetime.now()

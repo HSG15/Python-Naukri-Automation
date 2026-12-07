@@ -75,17 +75,17 @@ tail -f daily_upload_stderr.log
 
 ---
 
-## Session Token & Bypassing Login reCAPTCHA
+## Session Token & Automatic Refresh
 
-Naukri requires a reCAPTCHA challenge during raw password-based API logins. The automation bypasses this permanently by caching your authenticated browser session (`nauk_at` cookie token) into `naukri_session.json`.
+Naukri requires interactive reCAPTCHA on raw password-based API logins, and its short-lived `nauk_at` access token expires after 1 hour. To keep scheduled runs working every day without re-logging in:
 
-If your session token expires in the future, refresh it in seconds:
-
-1. Open [Naukri.com](https://www.naukri.com) in your browser where you are logged in.
-2. Open DevTools (**Cmd + Option + I**) -> **Application** -> **Cookies** -> `https://www.naukri.com`.
-3. Copy the value of the **`nauk_at`** cookie.
-4. Run:
+1. **Full Cookie + Refresh Token (`nauk_rt`) Persistence**:
+   `src/client/naukri_client.py` caches both `nauk_at` and the long-lived `nauk_rt` refresh cookie in `naukri_session.json`. Whenever `nauk_at` expires, it automatically calls Naukri's `login-status` refresh endpoint to obtain a new 1-hour `nauk_at` token.
+2. **One-Click Browser Login (Recommended)**:
+   Run:
    ```bash
-   venv/bin/python save_session.py "<pasted_token>" --upload
+   venv/bin/python save_session.py --browser --upload
    ```
-This immediately saves and validates the token, then triggers the profile refresh and resume upload. Subsequent scheduled runs will continue to reuse this token automatically.
+   Sign in once inside the visible browser window (completing any reCAPTCHA/OTP directly). All cookies including `HttpOnly` `nauk_rt` are saved to `naukri_session.json` and `.naukri_browser_profile/`, and today's upload starts immediately.
+3. **Tampermonkey Auto-Sync Bridge (Optional extra layer)**:
+   `setup_scheduler.sh` keeps `track_profile.py --serve` running on `http://127.0.0.1:5050`. Updating Tampermonkey with `naukri_engagement.user.js` (v1.3.0) automatically syncs live `nauk_at` tokens whenever a Naukri tab is open.

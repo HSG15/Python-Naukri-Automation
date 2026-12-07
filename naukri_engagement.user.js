@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Naukri Engagement Assistant
 // @namespace    https://naukri-engagement.local/
-// @version      1.2.0
-// @description  Boosts Naukri search appearance by simulating genuine human browsing — auto-scrolls job listings, opens JDs, reads them, and keeps your profile active. Install in Tampermonkey, then pin a Naukri tab.
+// @version      1.3.0
+// @description  Boosts Naukri search appearance by simulating genuine human browsing — auto-scrolls job listings, opens JDs, reads them, keeps your profile active, and syncs live session tokens to your local automation server.
 // @author       HSG Automation
 // @match        https://www.naukri.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -523,9 +525,108 @@
     }, 1000);
 
     // =========================================================
+    //  Session Token Auto-Sync Bridge -> localhost:5050
+    // =========================================================
+    let _lastSyncedToken = '';
+    let _lastSyncAt = 0;
+
+    function getCookieValue(name) {
+        const prefix = name + '=';
+        const parts = (document.cookie || '').split(';');
+        for (let i = 0; i < parts.length; i++) {
+            const p = parts[i].trim();
+            if (p.indexOf(prefix) === 0) {
+                try { return decodeURIComponent(p.slice(prefix.length)); }
+                catch (_) { return p.slice(prefix.length); }
+            }
+        }
+        return '';
+    }
+
+    function getJwtExpMs(token) {
+        try {
+            const seg = token.split('.')[1];
+            if (!seg) return 0;
+            const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
+            const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+            const payload = JSON.parse(atob(pad));
+            return (payload.exp || 0) * 1000;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    function postTokenToLocalServer(token) {
+        const body = JSON.stringify({ nauk_at: token });
+        const url = 'http://127.0.0.1:5050/api/session';
+        if (typeof GM_xmlhttpRequest === 'function') {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: url,
+                headers: { 'Content-Type': 'application/json' },
+                data: body,
+                onload: function (res) {
+                    if (res.status >= 200 && res.status < 300) {
+                        _lastSyncedToken = token;
+                        _lastSyncAt = Date.now();
+                        console.log('[NKE] Synced live nauk_at token to local automation server.');
+                    }
+                },
+                onerror: function () { /* Local server may not be running */ }
+            });
+        } else {
+            fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: body
+            }).then(function (r) {
+                if (r.ok) {
+                    _lastSyncedToken = token;
+                    _lastSyncAt = Date.now();
+                }
+            }).catch(function () {});
+        }
+    }
+
+    async function syncSessionToken() {
+        try {
+            let token = getCookieValue('nauk_at');
+            let expMs = token ? getJwtExpMs(token) : 0;
+
+            // If missing or expiring within 10 minutes, ask Naukri to refresh nauk_at via HttpOnly nauk_rt
+            if (!token || (expMs > 0 && expMs - Date.now() < 10 * 60 * 1000)) {
+                try {
+                    await fetch('https://www.naukri.com/central-login-services/v0/credentials/login-status', {
+                        method: 'GET',
+                        credentials: 'include',
+                        headers: {
+                            'Accept': 'application/json',
+                            'Content-Type': 'application/json',
+                            'AppId': '105',
+                            'SystemId': 'jobseeker'
+                        }
+                    });
+                    token = getCookieValue('nauk_at');
+                    expMs = token ? getJwtExpMs(token) : 0;
+                } catch (_) {}
+            }
+
+            if (!token) return;
+            if (expMs > 0 && expMs <= Date.now() + 60 * 1000) return;
+
+            if (token !== _lastSyncedToken || (Date.now() - _lastSyncAt) > 10 * 60 * 1000) {
+                postTokenToLocalServer(token);
+            }
+        } catch (_) {}
+    }
+
+    // =========================================================
     //  Boot
     // =========================================================
     function boot() {
+        setTimeout(syncSessionToken, 2000);
+        setInterval(syncSessionToken, 5 * 60 * 1000);
+
         if (/nlogin|checkout|payment/i.test(location.pathname)) {
             setTimeout(function () { location.href = CFG.SEARCH_PAGES[0]; }, 2000);
             return;

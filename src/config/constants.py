@@ -6,6 +6,7 @@ import re
 
 
 LOGIN_URL = "https://www.naukri.com/central-login-services/v1/login"
+LOGIN_STATUS_URL = "https://www.naukri.com/central-login-services/v0/credentials/login-status"
 OTP_VERIFY_URL = "https://www.naukri.com/central-login-services/v0/otp-login"
 OTP_SEND_URL = "https://www.naukri.com/central-login-services/v1/otp"
 PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
